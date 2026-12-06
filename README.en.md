@@ -6,6 +6,14 @@ FileDeck is a local iOS toolbox for downloads, file organization, media tools, a
 
 This project is still in personal use and testing, so expect bugs. Please open a GitHub issue with the app build, iOS version, and steps to reproduce. I’ll use your feedback to improve the app. Forks, modifications, and pull requests are welcome. Remove credentials, private links, and personal files before posting.
 
+## Screenshots
+
+<img src="docs/screenshots/home.png" alt="Workbench" width="270"> <img src="docs/screenshots/downloading.png" alt="Download in progress" width="270">
+
+<img src="docs/screenshots/island.png" alt="Download Live Activity in Dynamic Island" width="540">
+
+Captured in the iPhone simulator while FileDeck was downloading a local test file.
+
 ## Build
 
 Install Xcode and XcodeGen, prepare the [build dependencies](BUILD.md), then generate the project for your edition.

@@ -6,6 +6,14 @@ FileDeck 是一个 iOS 本地工具箱，包含下载、文件整理、媒体工
 
 目前仍处于个人自用和测试阶段，可能有 Bug。遇到问题欢迎开 GitHub Issue，留下版本、iOS 版本和复现步骤，我会根据反馈修正。也欢迎 fork、修改和提交 PR。请在提交前移除账号凭证、私密链接和个人文件。
 
+## 实际运行截图
+
+<img src="docs/screenshots/home.png" alt="工作台" width="270"> <img src="docs/screenshots/downloading.png" alt="下载中" width="270">
+
+<img src="docs/screenshots/island.png" alt="下载灵动岛" width="540">
+
+在 iPhone 模拟器运行 FileDeck 并下载本地测试文件时截取。
+
 ## 构建
 
 安装 Xcode 与 XcodeGen，准备 [构建依赖](BUILD.md)，再按需生成工程。
