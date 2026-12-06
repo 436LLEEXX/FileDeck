@@ -1,0 +1,669 @@
+// Cloudn · SPDX-License-Identifier: AGPL-3.0-or-later
+import CloudnKit
+import SwiftUI
+import UIKit
+import WebKit
+
+/// 网页登录：独立的非持久化 WKWebView 会话，登录完成后读取该平台域下的 Cookie，校验后存入钥匙串
+struct WebLoginView: View {
+    let kind: AccountKind
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var store = WebLoginStore()
+    @State private var verifying = false
+    @State private var hint: String?
+    @State private var canReuseBrowserSession = false
+    @State private var canRefreshXiaohongshu = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ProgressLine(value: store.progress)
+                    .opacity(store.progress < 1 ? 1 : 0)
+                    .animation(.easeOut(duration: 0.3), value: store.progress < 1)
+                LoginWebView(kind: kind, store: store)
+                    .overlay {
+                        if store.loadError == nil && !store.committed {
+                            VStack(spacing: 10) {
+                                Spinner()
+                                Text("正在打开 \(kind.loginURL.host ?? "登录页")…").font(.footnote).foregroundStyle(Color.ink3)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.surface)
+                            .allowsHitTesting(false)
+                        }
+                        if store.blank && store.loadError == nil {
+                            VStack(spacing: 12) {
+                                IconView(.warning, size: 28).foregroundStyle(Color.clayInk)
+                                Text("登录页没有显示内容").font(.headline).foregroundStyle(Color.ink)
+                                Text(store.blankHint).font(.footnote).foregroundStyle(Color.ink2).multilineTextAlignment(.center)
+                                Button("重试") { store.reload(kind.loginURL) }
+                                    .buttonStyle(PillButtonStyle(kind: .primary, height: 42))
+                                if !store.desktop && store.lastStatus != 429 && store.lastStatus != 403 {
+                                    Button("改用电脑版页面") { store.switchToDesktop(kind.loginURL) }
+                                        .buttonStyle(PillButtonStyle(kind: .secondary, height: 42))
+                                }
+                                Button("复制排查信息") {
+                                    Task {
+                                        let info = await store.diagnostics()
+                                        Clipboard.copy(info)
+                                        app.show("已复制排查信息，可以粘贴发给开发者")
+                                    }
+                                }
+                                .font(.footnote.weight(.medium))
+                                instagramRecovery
+                            }
+                            .padding(24)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.surface)
+                        }
+                        if let error = store.loadError {
+                            VStack(spacing: 12) {
+                                IconView(.warning, size: 28).foregroundStyle(Color.clayInk)
+                                Text("登录页打开失败").font(.headline).foregroundStyle(Color.ink)
+                                Text(error).font(.footnote).foregroundStyle(Color.ink2).multilineTextAlignment(.center)
+                                Button("重试") { store.reload(kind.loginURL) }
+                                    .buttonStyle(PillButtonStyle(kind: .primary, height: 42))
+                                instagramRecovery
+                            }
+                            .padding(24)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.surface)
+                        }
+                    }
+                if canReuseBrowserSession {
+                    Button("使用已有的浏览器登录") {
+                        Task { await reuseBrowserSession() }
+                    }
+                    .buttonStyle(PillButtonStyle(kind: .secondary, height: 44))
+                    .disabled(verifying)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.paper)
+                    .accessibilityIdentifier("account-reuse-browser-session")
+                }
+                if let hint {
+                    VStack(spacing: 0) {
+                        Rectangle().fill(Color.hairline).frame(height: 1)
+                        Text(hint)
+                            .font(.footnote)
+                            .foregroundStyle(Color.ink2)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity)
+                        if canRefreshXiaohongshu {
+                            Button("刷新当前网页") {
+                                canRefreshXiaohongshu = false
+                                self.hint = "网页刷新后，点右上角「完成」确认。"
+                                store.refreshCurrentPage()
+                            }
+                            .font(.footnote.weight(.medium))
+                            .padding(.bottom, 10)
+                            .disabled(verifying)
+                        }
+                    }
+                    .background(Color.surface)
+                }
+            }
+            .navigationTitle("登录\(kind.displayName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if verifying { Spinner() } else {
+                        Button("完成") { Task { await finish(manual: true) } }
+                    }
+                }
+            }
+        }
+        .task(id: store.attempt) {
+            // 连接被静默丢弃时网页既不报错也不显示：20 秒还没收到页面就当超时
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled else { return }
+            if !store.committed && store.loadError == nil { store.timedOut(kind.loginURL) }
+        }
+        .task {
+            if app.accounts.pendingAdd != kind, !app.accounts.isLoggedIn(kind) {
+                canReuseBrowserSession = !(await WebLoginStore.reusableCredential(for: kind)).isEmpty
+            }
+            hint = switch kind {
+            case .quark: "可用手机号验证码登录；若只显示二维码，可在页面中切换登录方式"
+            case .xunlei, .pan123: "登录后会自动识别；未识别时点「完成」"
+            case .aliyun: "切换到短信验证码或账号密码登录（二维码需另一台设备扫），登录后自动识别"
+            case .douyin: "点右上角「登录」，用手机号验证码登录，登录后自动识别"
+            case .xiaohongshu: "在小红书网页完成登录后，点右上角「完成」确认。"
+            case .pixiv: "请用 pixiv 账号密码登录；Google / Apple 账号登录在内嵌网页中无法使用"
+            case .tiktok: "选择「使用手机号 / 邮箱 / 用户名登录」；Google / Apple 账号登录在内嵌网页中无法使用"
+            case .twitter, .instagram, .threads, .reddit, .facebook: "请用账号密码登录；Google / Apple 账号登录在内嵌网页中无法使用"
+            default: nil
+            }
+            guard kind != .xiaohongshu else { return }
+            // 轮询登录态：关键凭据出现即自动校验保存；同一份凭据校验失败过就不再重复请求
+            var tried = ""
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if verifying { continue }
+                let credential = await store.credential(for: kind)
+                guard kind.looksLoggedIn(credential), credential != tried else { continue }
+                tried = credential
+                if await finish(manual: false) { return }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var instagramRecovery: some View {
+        if kind == .instagram {
+            Button("在 Safari 打开登录页") { openURL(kind.loginURL) }
+                .buttonStyle(PillButtonStyle(kind: .secondary, height: 42))
+            Text("可用 Safari 检查同一网络是否能打开 Instagram。FileDeck 网页会话需在应用内登录。")
+                .font(.caption).foregroundStyle(Color.ink3).multilineTextAlignment(.center)
+        }
+    }
+
+    private func reuseBrowserSession() async {
+        guard !verifying else { return }
+        verifying = true
+        defer { verifying = false }
+        let credential = await WebLoginStore.reusableCredential(for: kind)
+        if !credential.isEmpty, let name = await app.accounts.login(kind, cookie: credential) {
+            app.show("已登录：\(name)")
+            dismiss()
+        } else {
+            canReuseBrowserSession = false
+            hint = "已有网页登录暂时无法验证，请重新登录后再点「完成」。"
+        }
+    }
+
+    @discardableResult
+    private func finish(manual: Bool) async -> Bool {
+        guard !verifying else { return false }
+        verifying = true
+        defer { verifying = false }
+        canRefreshXiaohongshu = false
+        let credential = await store.credential(for: kind)
+        guard kind.looksLoggedIn(credential) else {
+            if manual {
+                canRefreshXiaohongshu = kind == .xiaohongshu
+                let msg = kind == .xiaohongshu
+                    ? "没有读到小红书网页会话。请在当前网页刷新一次，然后再点「完成」。"
+                    : "还没有检测到登录状态，请先在页面中完成登录"
+                hint = msg
+                app.show(msg, error: true)
+            }
+            return false
+        }
+        let pageIdentity = kind == .xiaohongshu ? await store.xiaohongshuPageIdentity() : nil
+        if let name = await app.accounts.login(kind, cookie: credential, webLogin: true,
+                                               xiaohongshuPageIdentity: pageIdentity) {
+            app.show("已登录：\(name)")
+            dismiss()
+            return true
+        }
+        if manual {
+            canRefreshXiaohongshu = kind == .xiaohongshu && pageIdentity == nil
+            let msg = kind == .xiaohongshu
+                ? (pageIdentity == nil
+                    ? "暂时无法核对小红书账号。可以刷新当前网页后重试。"
+                    : "已核对小红书账号，但保存登录状态失败。请保持手机解锁后重试。")
+                : "暂时无法验证登录。请确认能打开自己的账号页，再点「完成」。"
+            hint = msg
+            app.show(msg, error: true)
+        }
+        return false
+    }
+}
+
+@MainActor
+@Observable
+final class WebLoginStore {
+    var progress: Double = 0
+    /// 页面加载失败的说明（内嵌网页加载失败时只会是一片空白，得自己显示出来）
+    var loadError: String?
+    /// 已收到页面（开始渲染）；之前显示「正在打开」
+    var committed = false
+    /// 每次重试加一，用来重新计时
+    var attempt = 0
+    /// 页面打开了却一片空白（脚本 / 资源没加载出来）
+    var blank = false
+    var blankHint = ""
+    /// 已改用电脑版页面（桌面 UA）
+    var desktop = false
+    /// 最近一次主页面的 HTTP 状态码与站点（空白时据此说明原因）
+    @ObservationIgnored var lastStatus = 0
+    @ObservationIgnored var lastHost = ""
+    @ObservationIgnored var responseType: String?
+    @ObservationIgnored var responseLength: Int64 = -1
+    @ObservationIgnored var nativeWebKit = false
+    /// 海外平台：连不上时提示开 VPN / 代理；国内网站只提示检查网络
+    @ObservationIgnored var overseas = false
+    @ObservationIgnored var blankCheck: Task<Void, Never>?
+    @ObservationIgnored let dataStore: WKWebsiteDataStore = {
+        let store = WKWebsiteDataStore.nonPersistent()
+        store.useAppProxy()
+        return store
+    }()
+    @ObservationIgnored weak var webView: WKWebView?
+
+    func refreshCurrentPage() {
+        guard let page = webView?.url, page.scheme == "https",
+              ["www.xiaohongshu.com", "xiaohongshu.com"].contains(page.host ?? "") else { return }
+        reload(page)
+    }
+
+    /// 页面空白时改用电脑版页面：有的站点手机版脚本在内嵌网页里跑不起来
+    func switchToDesktop(_ url: URL) {
+        desktop = true
+        if !nativeWebKit { webView?.customUserAgent = VideoHTTP.uaChrome }
+        Log.info("网页登录：改用电脑版页面")
+        reload(url)
+    }
+
+    /// 页面加载后隔几秒看有没有内容：空白就记下加载失败的资源，并给出提示
+    func scheduleBlankCheck() {
+        blankCheck?.cancel()
+        blankCheck = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, let webView = self.webView, self.loadError == nil else { return }
+            let script = "(function(){var b=document.body;var t=b?(b.innerText||'').trim().length:0;"
+                + "var n=document.querySelectorAll('input,button,a').length;"
+                + "var e=(window.__cloudnErrors||[]).slice(0,8).join(' | ');return t+'|'+n+'|'+e;})()"
+            guard let value = try? await webView.evaluateJavaScript(script) as? String else { return }
+            let parts = value.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            let text = Int(parts.first ?? "") ?? 0
+            let controls = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+            let errors = parts.count > 2 ? parts[2] : ""
+            // 有内容了（单页应用晚渲染出来）：收起之前的空白提示
+            guard text < 5 && controls == 0 else { self.blank = false; return }
+            Log.error("网页登录：页面空白 \(webView.url?.host ?? "")（加载失败的资源：\(errors.isEmpty ? "无记录" : errors)）")
+            let site = self.lastHost.replacingOccurrences(of: "www.", with: "")
+            if self.lastStatus == 429 || self.lastStatus == 403 {
+                self.blankHint = "\(site) 返回 HTTP \(self.lastStatus)，没有提供可显示的登录页。可稍后重试，或用 Safari 对照。"
+                self.blank = true
+                return
+            }
+            if self.nativeWebKit && errors.isEmpty {
+                self.blankHint = "登录页没有返回可显示的内容（\(self.lastStatus > 0 ? "HTTP \(self.lastStatus)" : "状态码未知")）。可重试或在 Safari 对照。"
+            } else {
+                self.blankHint = self.overseas
+                ? "页面资源没有加载出来，常见于 VPN 没代理它的资源域名（如 cdninstagram.com、fbcdn.net）。\n\n可把 VPN 切到全局模式后重试，或改用电脑版页面。"
+                : "页面打开了，但内容没有加载出来，可以重试或改用电脑版页面。"
+            }
+            self.blank = true
+        }
+    }
+
+    /// 排查信息（页面结构摘要、出错的脚本 / 资源、UA），同时写进诊断日志
+    func diagnostics() async -> String {
+        guard let webView else { return "没有网页" }
+        let value = (try? await webView.evaluateJavaScript(LoginWebView.diagnosticsScript) as? String) ?? "读取失败"
+        let status = lastStatus > 0 ? String(lastStatus) : "未知"
+        let length = responseLength >= 0 ? String(responseLength) : "未知"
+        let text = "FileDeck 网页登录排查\n系统 iOS \(UIDevice.current.systemVersion) · 电脑版页面 \(desktop ? "是" : "否")\nHTTP \(status) · \(responseType ?? "未知类型") · 响应长度 \(length)\n\(value)"
+        Log.info("网页登录：排查信息 \(lastHost) HTTP \(status)")
+        return text
+    }
+
+    func reload(_ url: URL) {
+        loadError = nil
+        blank = false
+        lastStatus = 0
+        responseType = nil
+        responseLength = -1
+        blankCheck?.cancel()
+        committed = false
+        attempt += 1
+        Log.info("网页登录：重试打开 \(url.host ?? "")")
+        webView?.load(URLRequest(url: url))
+    }
+
+    func timedOut(_ url: URL) {
+        Log.error("网页登录：打开 \(url.host ?? "") 超时（20 秒没有收到页面）")
+        webView?.stopLoading()
+        loadError = overseas
+            ? "连接 \(url.host ?? "登录页") 超时。\n\n海外平台需开启 VPN，或在「设置 › 网络代理」中填写代理"
+            : "网络连接超时，请检查网络后重试"
+    }
+
+    func failed(_ error: Error) {
+        let e = error as NSError
+        // 主动取消、被新的跳转打断都不算失败
+        if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
+        if e.domain == "WebKitErrorDomain" && e.code == 102 { return }
+        Log.error("网页登录：页面加载失败 \(e.domain) \(e.code) \(e.localizedDescription)")
+        var message = e.localizedDescription
+        if e.domain == NSURLErrorDomain, [NSURLErrorTimedOut, NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
+                                          NSURLErrorCannotFindHost, NSURLErrorSecureConnectionFailed].contains(e.code), overseas {
+            message += "\n\n海外平台需开启 VPN，或在「设置 › 网络代理」中填写代理"
+        }
+        loadError = message
+    }
+
+    /// 按平台的读取方式取当前登录凭据（未登录时为空串或不完整的值）
+    func credential(for kind: AccountKind) async -> String {
+        switch kind.capture {
+        case .cookies(let domains):
+            return await cookies(domains: domains)
+        case .script(let script):
+            guard let webView, let value = try? await webView.evaluateJavaScript(script) as? String else { return "" }
+            return value
+        }
+    }
+
+    func xiaohongshuPageIdentity() async -> String? {
+        guard let webView, let page = webView.url, page.scheme == "https",
+              ["www.xiaohongshu.com", "xiaohongshu.com"].contains(page.host ?? ""),
+              !page.path.contains("/login"), !page.path.contains("captcha"),
+              let raw = try? await webView.evaluateJavaScript(LoginWebView.xiaohongshuIdentityScript) as? String,
+              webView.url == page, let state = JSON(text: raw) else { return nil }
+        if case .verified(let name) = AccountValidator.xiaohongshuIdentity(in: state) { return name }
+        // The initial server state may still describe a guest after an in-page login.
+        // The live site can identify the owner through its profile link or owner-only controls.
+        let ownProfile = state["ownProfile"].string
+        guard ownProfile.range(of: #"^[a-fA-F0-9]{24}$"#, options: .regularExpression) != nil else { return nil }
+        return "小红书账号 · \(ownProfile.suffix(4))"
+    }
+
+    /// 只读取 FileDeck 自己的浏览器会话。只有用户点下「使用已有的浏览器登录」才向平台校验。
+    static func reusableCredential(for kind: AccountKind) async -> String {
+        guard kind.isDrive, case .cookies(let domains) = kind.capture, !domains.isEmpty else { return "" }
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let credential = cookiePairs(cookies, domains: domains).joined(separator: "; ")
+        return kind.looksLoggedIn(credential) ? credential : ""
+    }
+
+    private static func cookiePairs(_ cookies: [HTTPCookie], domains: [String]) -> [String] {
+        var seen = Set<String>()
+        var pairs: [String] = []
+        let now = Date()
+        for domain in domains {
+            for cookie in cookies {
+                let host = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                guard (host == domain || host.hasSuffix("." + domain)),
+                      cookie.expiresDate.map({ $0 > now }) != false,
+                      !cookie.value.isEmpty, seen.insert(cookie.name).inserted else { continue }
+                pairs.append("\(cookie.name)=\(cookie.value)")
+            }
+        }
+        return pairs
+    }
+
+    /// 拼出这些域（含子域）下的 Cookie；同名 Cookie 以靠前的域为准
+    func cookies(domains: [String]) async -> String {
+        let all = await dataStore.httpCookieStore.allCookies()
+        var pairs = Self.cookiePairs(all, domains: domains)
+        var seen = Set(pairs.compactMap { $0.split(separator: "=", maxSplits: 1).first.map(String.init) })
+        if let webView, let host = webView.url?.host?.lowercased(),
+           domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }),
+           let raw = try? await webView.evaluateJavaScript("document.cookie") as? String, !raw.isEmpty {
+            // 刚通过 JS / XHR 登录完成时 WKHTTPCookieStore 可能尚未同步，补充当前页面 document.cookie
+            for item in raw.split(separator: ";") {
+                let parts = item.split(separator: "=", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let name = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty, seen.insert(name).inserted else { continue }
+                pairs.append("\(name)=\(value)")
+            }
+        }
+        return pairs.joined(separator: "; ")
+    }
+}
+
+struct LoginWebView: UIViewRepresentable {
+    let kind: AccountKind
+    let store: WebLoginStore
+
+    func makeUIView(context: Context) -> WKWebView {
+        store.overseas = OverseasAccount.kinds.contains(kind)
+        store.nativeWebKit = kind == .instagram
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = store.dataStore
+        let mobileSafari = kind.loginUserAgent == VideoHTTP.uaIPhone
+        if mobileSafari && !store.nativeWebKit {
+            // 用 WebKit 自带的 UA（系统版本与内核一致）再补上 Safari 标识：
+            // 写死的旧版本号与真实内核对不上时，部分站点（如 Instagram）会给出空白页
+            config.applicationNameForUserAgent = "Version/\(Self.safariVersion) Mobile/15E148 Safari/604.1"
+        }
+        // 记下加载失败的脚本 / 图片等资源，页面空白时写进诊断日志
+        config.userContentController.addUserScript(WKUserScript(source: Self.resourceErrorScript, injectionTime: .atDocumentStart,
+                                                                forMainFrameOnly: true))
+        if let script = kind.loginPageScript {
+            config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.scrollView.isScrollEnabled = true
+        webView.scrollView.bouncesZoom = true
+        if !mobileSafari && !store.nativeWebKit { webView.customUserAgent = kind.loginUserAgent }
+        webView.navigationDelegate = context.coordinator
+        context.coordinator.store = store
+        store.webView = webView
+        webView.allowsBackForwardNavigationGestures = true
+        context.coordinator.observation = webView.observe(\.estimatedProgress, options: [.new]) { view, _ in
+            Task { @MainActor in store.progress = view.estimatedProgress }
+        }
+        webView.load(URLRequest(url: kind.loginURL))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.observation?.invalidate()
+        coordinator.observation = nil
+        coordinator.store?.blankCheck?.cancel()
+        coordinator.store?.blankCheck = nil
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+    }
+
+    static let resourceErrorScript = """
+    (function(){try{window.__cloudnErrors=[];var push=function(m){if(window.__cloudnErrors.length<30)window.__cloudnErrors.push(m);};
+      window.addEventListener('error',function(e){var t=e.target;
+      var s=t&&(t.src||t.href);if(s){push('res:'+String(s).split('?')[0]);}
+      else if(e.message){push('js:'+String(e.message).slice(0,160)+' @'+String(e.filename||'').split('?')[0].slice(-60)+':'+e.lineno);}},true);
+      window.addEventListener('unhandledrejection',function(e){var r=e.reason;push('promise:'+String((r&&(r.message||r))||'').slice(0,160));});
+      var ce=console.error;console.error=function(){try{push('console:'+Array.prototype.slice.call(arguments).map(String).join(' ').slice(0,160));}catch(x){}
+        return ce.apply(console,arguments);};}catch(x){}})()
+    """
+
+    /// 页面空白时收集的排查信息：地址、标题、加载状态、页面结构摘要、出错的资源 / 脚本、UA
+    static let diagnosticsScript = """
+    (function(){var b=document.body;var h=b?b.innerHTML:'';
+      return JSON.stringify({host:location.hostname,ready:document.readyState,
+        bodyChars:h.length,scripts:document.scripts.length,
+        resourceErrors:(window.__cloudnErrors||[]).length,ua:navigator.userAgent});})()
+    """
+
+    static let xiaohongshuIdentityScript = #"""
+    (() => {
+      // Vue can expose the live login state as refs with circular internal links.
+      // Read only the scalar values needed by the native login validator.
+      const unwrap = value => value?.__v_isRef === true ? value.value : value;
+      const scalar = (value, type) => {
+        const resolved = unwrap(value);
+        return typeof resolved === type ? resolved : undefined;
+      };
+      const user = unwrap(window.__INITIAL_STATE__?.user);
+      const info = unwrap(user?.userInfo);
+      const profileID = path => path.match(/^\/user\/profile\/([0-9a-f]{24})\/?$/i)?.[1];
+      const visible = el => {
+        const bounds = el.getBoundingClientRect();
+        return bounds.width > 0 && bounds.height > 0 && getComputedStyle(el).visibility === "visible";
+      };
+      const label = el => (el.getAttribute("aria-label") || el.innerText || "").trim();
+      let ownProfile = "";
+      for (const link of document.querySelectorAll('a[href*="/user/profile/"]')) {
+        if (!["我", "我的主页", "我的个人主页"].includes(label(link)) || !visible(link)) continue;
+        const target = new URL(link.href);
+        if (target.origin !== location.origin) continue;
+        ownProfile = profileID(target.pathname) || "";
+        if (ownProfile) break;
+      }
+      const currentProfile = profileID(location.pathname);
+      if (!ownProfile && currentProfile) {
+        const controls = document.querySelectorAll('button,[role="button"]');
+        if ([...controls].some(el => ["编辑资料", "编辑个人资料", "编辑主页"].includes(label(el)) && visible(el))) {
+          ownProfile = currentProfile;
+        } else {
+          // The desktop profile on iPhone may only show the owner's browsing-history tab.
+          // Match the whole profile tab row so a note title or a public collection cannot verify a login.
+          const tabLabels = 'span,div,a,button,[role="tab"]';
+          const tabs = [...document.querySelectorAll(tabLabels)].filter(el =>
+            ["笔记", "收藏", "点赞", "赞过", "浏览记录"].includes(label(el)) &&
+            !el.closest('article,[role="article"]') && visible(el));
+          for (const history of tabs.filter(el => label(el) === "浏览记录")) {
+            let group = history.parentElement;
+            for (let level = 0; group && group !== document.body && level < 3; level++, group = group.parentElement) {
+              const row = group.getBoundingClientRect();
+              if (row.height > 120) break;
+              const center = el => {
+                const rect = el.getBoundingClientRect();
+                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+              };
+              const end = center(history);
+              const sameRow = tabs.filter(el => {
+                const position = center(el);
+                return group.contains(el) && position.x < end.x && Math.abs(position.y - end.y) <= 12;
+              });
+              const names = new Set(sameRow.map(label));
+              if (names.has("笔记") && names.has("收藏") && (names.has("点赞") || names.has("赞过"))) {
+                ownProfile = currentProfile;
+                break;
+              }
+            }
+            if (ownProfile) break;
+          }
+        }
+      }
+      return JSON.stringify({
+        user: user && {loggedIn:scalar(user.loggedIn, "boolean"), userInfo:{
+          guest:scalar(info?.guest, "boolean"), userId:scalar(info?.userId, "string"),
+          nickname:scalar(info?.nickname, "string")
+        }}, ownProfile
+      });
+    })()
+    """#
+
+    /// 强制按桌面宽度渲染
+    static func viewportScript(width: Int) -> String {
+        """
+        (function(){try{
+          var m=document.querySelector('meta[name="viewport"]');
+          if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');(document.head||document.documentElement).appendChild(m);}
+          m.setAttribute('content','width=\(width)');
+        }catch(e){}})()
+        """
+    }
+
+    /// 桌面页面缩放到一屏宽：视口宽度取页面实际内容宽度（至少 1024），打开滚动；单页应用晚渲染，隔一会儿再量两次
+    static let fitToWidthScript = """
+    (function(){function fit(){try{
+      var d=document.documentElement,b=document.body;
+      var w=Math.max(d?d.scrollWidth:0,b?b.scrollWidth:0,1024);
+      var m=document.querySelector('meta[name="viewport"]');
+      if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');(document.head||d).appendChild(m);}
+      var c='width='+w+', user-scalable=yes';
+      if(m.getAttribute('content')!==c)m.setAttribute('content',c);
+      if(!document.getElementById('__cloudn_fit')){var s=document.createElement('style');s.id='__cloudn_fit';
+        s.textContent='html,body{overflow:auto !important;-webkit-overflow-scrolling:touch;}'+
+          'input,select,textarea{font-size:16px !important;}';(document.head||d).appendChild(s);}
+    }catch(e){}}
+    fit();setTimeout(fit,800);setTimeout(fit,2500);})()
+    """
+
+    /// 固定较窄的桌面视口、隐藏宣传图、放宽 OAuth iframe（参考 YunX 的 DESKTOP_RENDER_FIX_JS）
+    static let xunleiRenderFix = """
+    (function(){try{
+      var m=document.querySelector('meta[name="viewport"]');
+      if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');(document.head||document.documentElement).appendChild(m);}
+      m.setAttribute('content','width=520');
+      var s=document.createElement('style');
+      s.textContent=['html,body{height:auto !important;overflow:visible !important;}',
+        '#__nuxt,#__layout,.wrapper,.login-page{height:auto !important;overflow:visible !important;}',
+        '.pan-share-web-content .banner-wrap{display:none !important;}',
+        '.pan-share-web-content .login-web{width:100% !important;max-width:100% !important;}',
+        '.login-web iframe,iframe{width:400px !important;max-width:100% !important;}'].join('');
+      (document.head||document.documentElement).appendChild(s);
+      window.dispatchEvent(new Event('resize'));
+    }catch(e){}})()
+    """
+
+    /// 「18.5」这样的系统主次版本号，对应同版本的 Safari
+    static var safariVersion: String {
+        UIDevice.current.systemVersion.split(separator: ".").prefix(2).joined(separator: ".")
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var observation: NSKeyValueObservation?
+        weak var store: WebLoginStore?
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     preferences: WKWebpagePreferences,
+                     decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+            if let store, store.nativeWebKit { preferences.preferredContentMode = store.desktop ? .desktop : .mobile }
+            decisionHandler(.allow, preferences)
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            Log.info("网页登录：开始打开 \(webView.url?.host ?? "")")
+            Task { @MainActor in store?.loadError = nil }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
+                Log.info("网页登录：HTTP \(http.statusCode) \(http.url?.absoluteString ?? "")")
+                let status = http.statusCode
+                let host = http.url?.host ?? ""
+                let type = http.mimeType
+                let length = http.expectedContentLength
+                Task { @MainActor in
+                    store?.lastStatus = status
+                    store?.lastHost = host
+                    store?.responseType = type
+                    store?.responseLength = length
+                }
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            // 资源被墙时连接挂着不断，didFinish 可能迟迟不来：从开始渲染起也计时检查空白
+            Task { @MainActor in
+                store?.committed = true
+                store?.scheduleBlankCheck()
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Task { @MainActor in
+                store?.committed = true
+                store?.scheduleBlankCheck()
+            }
+            // 页面加载完却没有内容（脚本出错、被拦截）：记下来便于排查
+            let probe = "(document.body ? document.body.innerText.length + ' 字 / ' + document.body.children.length + ' 个元素' : '没有 body') + ' · ' + navigator.userAgent"
+            webView.evaluateJavaScript(probe) { value, _ in
+                Log.info("网页登录：加载完成 \(webView.url?.host ?? "") 内容 \((value as? String) ?? "?")")
+            }
+        }
+
+        /// 网页进程被系统回收：会白屏，自动重新加载
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            Log.error("网页登录：网页进程意外退出，重新加载")
+            webView.reload()
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            Task { @MainActor in store?.failed(error) }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            Task { @MainActor in store?.failed(error) }
+        }
+    }
+}

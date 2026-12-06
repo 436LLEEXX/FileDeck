@@ -1,0 +1,13 @@
+include:
+  - project.yml
+targets:
+  BiliSavePro:
+    dependencies:
+      - target: BiliSaveProShare
+        embed: true
+  BiliSaveProShare:
+    sources:REPLACE:
+      - path: Packages/CloudnUpstream/CloudnShare
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"

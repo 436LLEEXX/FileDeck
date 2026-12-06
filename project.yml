@@ -1,0 +1,291 @@
+name: BiliSavePro
+options:
+  bundleIdPrefix: com.bilisave
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    CODE_SIGN_STYLE: Automatic
+    CLANG_ENABLE_MODULES: YES
+
+packages:
+  CloudnKit:
+    path: Packages/CloudnUpstream/CloudnKit
+
+targets:
+  BiliSavePro:
+    type: application
+    platform: iOS
+    sources:
+      # Info.plist 由 INFOPLIST_FILE 单独处理；ShareExtension 属于扩展 target。
+      # 不排除的话 xcodebuild 会把 Info.plist 当资源复制，报 "Multiple commands produce Info.plist"。
+      - path: App
+        excludes:
+          - Info.plist
+          - ShareExtension/**
+      # 直接把 Core 源码编进 app target：避免 SwiftPM 解析在受限环境里调用 sandbox-exec
+      # 失败（"Could not resolve package dependencies: sandbox_apply"）。Core 仍是独立
+      # SwiftPM 包，`swift test` 不受影响。
+      - path: Packages/BiliSaveCore/Sources/BiliSaveCore
+      - path: Shared
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+      - path: Resources/PrivacyInfo.xcprivacy
+      # 内置浏览器的油猴脚本 + 依赖（必须整体保留目录结构，运行时按 bundlePath 找）
+      - path: Resources/user-scripts
+        type: folder
+        buildPhase: resources
+      # Python 标准库必须用 folder reference（蓝色文件夹）整体复制，
+      # 否则 Xcode 会把几千个 .py 平铺到 bundle 根目录并因重名报错。
+      - path: Resources/python
+        type: folder
+        buildPhase: resources
+      - path: Packages/CloudnUpstream/Cloudn/Assets.xcassets
+        buildPhase: resources
+      - path: Packages/CloudnUpstream/LICENSE
+        buildPhase: resources
+      - path: Packages/CloudnUpstream/ORIGIN.md
+        buildPhase: resources
+      - path: vendor/Archive/libarchive-LICENSE.txt
+        buildPhase: resources
+      - path: vendor/Archive/xz-LICENSE.txt
+        buildPhase: resources
+      - path: vendor/Archive/zstd-LICENSE.txt
+        buildPhase: resources
+      - path: Packages/CloudnUpstream/Cloudn/Resources/Fonts/NotoSerifSC-SemiBold.ttf
+        buildPhase: resources
+    dependencies:
+      - target: CloudnWorkspace
+        embed: true
+      - target: FileDeckDownloadWidget
+        embed: true
+      - framework: vendor/Python.xcframework
+        embed: true
+        codeSign: false
+      # 分享扩展（SideStore / 自签时才有意义：每个 .appex 需要独立的 App ID）
+      # 默认注释掉；用 `xcodegen generate` + SideStore 安装时把它打开。
+      # - target: BiliSaveProShare
+      #   embed: true
+      - framework: vendor/BiliRqbit/BiliRqbit.xcframework
+        embed: false
+        codeSign: false
+      # libVLC（静态库）用于全格式播放：mkv/avi/ts 等 AVPlayer 不认的格式
+      - framework: vendor/libvlc.xcframework
+        embed: false
+        codeSign: false
+      # libVLC 静态链接需要的系统 framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreImage.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreServices.framework
+      - sdk: CoreText.framework
+      - sdk: CoreVideo.framework
+      - sdk: Foundation.framework
+      - sdk: QuartzCore.framework
+      - sdk: Security.framework
+      - sdk: UIKit.framework
+      - sdk: VideoToolbox.framework
+      - framework: vendor/Archive/FileDeckArchive.xcframework
+        embed: false
+      - sdk: libxml2.tbd
+      - sdk: libz.tbd
+    info:
+      path: App/Info.plist
+      properties:
+        UIAppFonts:
+          - NotoSerifSC-SemiBold.ttf
+        CFBundleDisplayName: FileDeck
+        CFBundleName: FileDeck
+        CFBundleShortVersionString: "0.7.0"
+        CFBundleVersion: "21"
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleLocalizations:
+          - zh-Hans
+          - en
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSupportsIndirectInputEvents: true
+        UIRequiredDeviceCapabilities:
+          - arm64
+        NSPhotoLibraryAddUsageDescription: 用于把下载好的视频和封面保存到你的相册，只申请「添加」权限，不读取你的相册内容。
+        NSPhotoLibraryUsageDescription: 用于把下载好的视频和封面保存到你的相册。
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        NSHumanReadableCopyright: 个人使用，请遵守各平台服务条款与著作权法。
+        NSLocalNetworkUsageDescription: 用于连接局域网中的 WebDAV 目录和 BT 节点。
+        NSSupportsLiveActivities: true
+        NSScreenCaptureUsageDescription: 由你确认分享屏幕后，FileDeck 在本机把滚动画面拼成一张长图。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        BGTaskSchedulerPermittedIdentifiers:
+          - "$(PRODUCT_BUNDLE_IDENTIFIER).bt.transfer"
+        UIBackgroundModes:
+          - processing
+          - audio
+          - screen-capture
+        # 供快捷指令 / 其它 App 直接唤起：bilisave://save?url=<encoded>
+        CFBundleURLTypes:
+          - CFBundleURLName: com.bilisave.pro.link
+            CFBundleURLSchemes:
+              - bilisave
+              - shiliu
+              - filedeck-download
+          # 其它 App 分享磁力时“用 FileDeck 打开”
+          - CFBundleURLName: com.bilisave.pro.magnet
+            CFBundleURLSchemes:
+              - magnet
+        # 种子文件：文件 App / 浏览器下载后可直接“用 FileDeck 打开”
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: 压缩包
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.zip-archive
+              - public.tar-archive
+              - org.gnu.gnu-zip-archive
+              - org.7-zip.7-zip-archive
+              - com.rarlab.rar-archive
+              - com.rarlab.rar
+          - CFBundleTypeName: BitTorrent 种子
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.bittorrent.torrent
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: org.bittorrent.torrent
+            UTTypeDescription: BitTorrent 种子文件
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - torrent
+              public.mime-type:
+                - application/x-bittorrent
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilisave.pro
+        PRODUCT_NAME: BiliSavePro
+        MARKETING_VERSION: "0.7.0"
+        CURRENT_PROJECT_VERSION: "21"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+        SWIFT_EMIT_LOC_STRINGS: YES
+        SWIFT_OBJC_BRIDGING_HEADER: App/BiliSavePro-Bridging-Header.h
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/vendor/Python.xcframework/ios-arm64/Python.framework/Headers $(SRCROOT)/Packages/BiliRqbit/include $(SRCROOT)/vendor/libvlc.xcframework/ios-arm64/Headers"
+        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(SRCROOT)/vendor/Python.xcframework/ios-arm64"
+        # iOS 27 SDK 的 @State 等是宏实现，编译器需在子沙箱里启动 swift-plugin-server。
+        # 受限环境（CI/沙箱）不允许嵌套沙箱，会报 sandbox_apply 失败，这里关掉前端沙箱。
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xfrontend -disable-sandbox"
+        # libVLC 是 C++ 静态库，需要显式链接 libc++；
+        # 它内置的 archive/转换插件还依赖系统的 bzip2 与 iconv。
+        # -u _clock_gettime：强制保留 ClockCompat.c 里的 clock_gettime 覆盖，
+        # 否则 dead_strip 会把它当无用符号删掉（Rust std 调用会被解析到 libSystem）。
+        OTHER_LDFLAGS: "$(inherited) -lc++ -lbz2 -liconv -Wl,-u,_clock_gettime -Wl,-interposable"
+        ENABLE_PREVIEWS: YES
+
+  # 分享扩展。手工构建脚本（build_ipa_manual.sh）也会单独编它，两条路互不影响。
+  # ⚠️ 装到设备时每个 .appex 都要有对应 App ID 的描述文件：
+  #    - 自签 / SideStore：正常，签名时会为它单独注册一个 App ID（占名额）
+  #    - 单一分发证书（当前 devicectl 安装路径）：签名会失败，所以那条路不带扩展
+  CloudnWorkspace:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Packages/CloudnUpstream/Cloudn
+        excludes:
+          - Assets.xcassets
+          - Resources
+          - App/CloudnApp.swift
+    dependencies:
+      - package: CloudnKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilisave.pro.CloudnWorkspace
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+
+  BiliSaveProShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: App/ShareExtension
+        excludes:
+          - Info.plist
+    info:
+      path: App/ShareExtension/Info.plist.generated
+      properties:
+        CFBundleDisplayName: 保存到 FileDeck
+        CFBundleShortVersionString: "0.7.0"
+        CFBundleVersion: "21"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilisave.pro.Share
+        PRODUCT_NAME: BiliSaveProShare
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xfrontend -disable-sandbox"
+        ENABLE_PREVIEWS: NO
+
+
+  FileDeckDownloadWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: DownloadActivityWidget
+        excludes:
+          - Info.plist
+      - path: Shared
+    info:
+      path: DownloadActivityWidget/Info.plist
+      properties:
+        CFBundleDisplayName: FileDeck 下载活动
+        CFBundleShortVersionString: "0.7.0"
+        CFBundleVersion: "21"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilisave.pro.DownloadWidget
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES

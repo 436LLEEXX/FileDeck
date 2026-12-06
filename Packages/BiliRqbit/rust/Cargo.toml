@@ -1,0 +1,41 @@
+[package]
+name = "bilisave-rqbit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+# staticlib 供 iOS 链接；rlib 让同一份代码能在 macOS 上被当普通 Rust 依赖测试
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+librqbit = { version = "9", default-features = false, features = ["rust-tls"] }
+# 需要 "time"：librqbit 内部用 tokio::time::interval。
+# iOS 上 tokio 的 time driver 之所以能用，是因为 App 侧用 ClockCompat.c
+# 把 iOS 不支持的 CLOCK_UPTIME_RAW 映射成了 CLOCK_MONOTONIC
+# （否则 std 的 Instant::now() 会 panic，见 App/ClockCompat.c）。
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "rt", "macros", "net", "io-util", "fs", "sync", "time"] }
+url = "2"
+serde_json = "1"
+anyhow = "1"
+# 边下边播用：在本地起一个只监听 127.0.0.1 的 HTTP 服务，
+# 把 Range 请求映射到 librqbit 的 handle.stream(file_id)（它实现了 AsyncRead + AsyncSeek）。
+axum = "0.8"
+tokio-util = { version = "0.7", features = ["io"] }
+
+# 上游 librqbit-dualstack-sockets 0.7.0 的 cfg 漏了 iOS：
+# `not(any(macos, windows))` 会让 iOS 走 Linux 专属的 SO_BINDTODEVICE 分支。
+# socket2 在 iOS 提供的是 IP_BOUND_IF（bind_device_by_index_v4，cfg 明确含 ios），
+# 所以把 Apple 全平台归到同一分支。补丁见同目录。
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "patch-librqbit-dualstack-sockets" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+# 刻意不用 panic = "abort"：
+# iOS 模拟器（arm64 原生）不支持 CLOCK_UPTIME_RAW，Rust std 的 Instant::now() 会 panic，
+# 而 tokio 建 runtime 时一定会调它 → panic=abort 会把整个 App 带走。
+# 保持 unwind，才能在 FFI 边界 catch_unwind 兜住，给出可读的错误而不是闪退。
+# 真机（arm64 iOS）没有这个问题。
