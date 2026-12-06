@@ -21,7 +21,23 @@ final class DownloadIsland {
     private var suppressed = false
     private var canStart = false
 
+    /// 平台视频下载（IG / 抖音 / B 站…）的状态来源。
+    /// 这条链路不经过网盘下载中心，所以单独接一路，否则视频下载时灵动岛永远是空的。
+    struct VideoStatus {
+        let title: String
+        let progress: Double?
+        let receivedBytes: Int64
+        let running: Bool
+    }
+
+    var videoProvider: (() -> VideoStatus?)?
+
     private init() {}
+
+    /// 视频下载进度/状态变了，重算一次灵动岛
+    func videoDidChange() {
+        refresh()
+    }
 
     func connect() {
         guard Self.isAvailable else { return }
@@ -53,12 +69,26 @@ final class DownloadIsland {
         }
 
         let snapshot = FileDeckDownloadServices.fileActivitySnapshot(checking: previousIDs)
+        let video = videoProvider?()
         if let activity, activity.activityState == .dismissed || activity.activityState == .ended {
             self.activity = nil
             lastState = nil
-            suppressed = !snapshot.active.isEmpty
+            suppressed = !snapshot.active.isEmpty || video != nil
         }
-        guard let primary = snapshot.active.first(where: \.running) ?? snapshot.active.first else {
+        // 网盘 / BT 优先；没有的话看平台视频下载这条链路
+        let primary: State?
+        if let active = snapshot.active.first(where: \.running) ?? snapshot.active.first {
+            previousIDs = Set(snapshot.active.map(\.id))
+            primary = State(title: String(active.title.prefix(140)), activeCount: snapshot.active.count,
+                            progressPercent: Self.percent(active.progress),
+                            phase: active.running ? .downloading : .waiting,
+                            receivedBytes: active.received)
+        } else if let video {
+            primary = State(title: String(video.title.prefix(140)), activeCount: 1,
+                            progressPercent: Self.percent(video.progress),
+                            phase: video.running ? .downloading : .waiting,
+                            receivedBytes: video.receivedBytes)
+        } else {
             let completion: State? = if snapshot.allPreviousCompleted, let lastState {
                 State(title: lastState.title, activeCount: 0, progressPercent: 100, phase: .completed)
             } else {
@@ -69,20 +99,20 @@ final class DownloadIsland {
             end(completion: completion)
             return
         }
-        previousIDs = Set(snapshot.active.map(\.id))
+        guard let primary else { return }
         guard !suppressed else { return }
 
-        let state = State(title: String(primary.title.prefix(140)), activeCount: snapshot.active.count,
-                          progressPercent: Self.percent(primary.progress),
-                          phase: primary.running ? .downloading : .waiting,
-                          receivedBytes: primary.received)
+        let state = primary
         let now = Date()
         guard state != lastState else { return }
         let statusChanged = state.title != lastState?.title || state.phase != lastState?.phase ||
             state.activeCount != lastState?.activeCount
         let content = ActivityContent(state: state, staleDate: now.addingTimeInterval(60), relevanceScore: 0)
         if let activity {
-            guard statusChanged || now.timeIntervalSince(lastUpdate) >= 2.5 else { return }
+            // 下载中每 0.5 秒推一次：灵动岛只显示百分比数字，间隔太长就会变成「一卡一卡跳」。
+            // 非下载态（等待 / 收尾）进度不动，没必要高频，保持 2.5 秒省电。
+            let interval: TimeInterval = state.phase == .downloading ? 0.5 : 2.5
+            guard statusChanged || now.timeIntervalSince(lastUpdate) >= interval else { return }
             Task { await activity.update(content) }
         } else {
             guard canStart, now.timeIntervalSince(lastUpdate) >= 2.5 else { return }

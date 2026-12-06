@@ -1,8 +1,9 @@
 import Foundation
 import AVFoundation
+import UIKit
 
-/// 队列中的一条下载任务。只在内存中存活，签名地址不落盘。
-struct DownloadJob: Identifiable {
+/// 平台下载队列中的一条任务。
+struct DownloadJob: Identifiable, Codable {
     let id: UUID
     let media: ResolvedMedia
     let partIndex: Int
@@ -44,6 +45,9 @@ struct DownloadJob: Identifiable {
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
 
+    /// 视频下载专用的系统后台会话标识。必须与 App 启动时注册的一致，系统才能把事件唤醒投递给本进程。
+    static let backgroundIdentifier = "com.bilisave.pro.video.background.v1"
+
     @Published private(set) var jobs: [DownloadJob] = []
 
     private let library: LibraryStore
@@ -63,13 +67,13 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 自己维护任务表：新 SDK 的 URLSession.allTasks 已改为 async 访问
     private var runningTasks: [UUID: [URLSessionTask]] = [:]
 
-    private enum StreamSlot: String {
+    private enum StreamSlot: String, Codable {
         case video
         case audio
         case merged
     }
 
-    private struct JobContext {
+    private struct JobContext: Codable {
         let media: ResolvedMedia
         let partIndex: Int
         let partTitle: String
@@ -94,19 +98,143 @@ final class DownloadManager: NSObject, ObservableObject {
         var audioURL: URL? { audioStream?.url }
     }
 
+    private struct Checkpoint: Codable {
+        let job: DownloadJob
+        let context: JobContext
+        let tasks: [StreamSlot: Int]
+    }
+
+    private var backgroundTasks: [StreamSlot: Int] = [:]
+    private static var checkpointURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("FileDeckVideoTransfers/active.json")
+    }
+
+    private func saveCheckpoint() throws {
+        guard let id = runningJobID, let context = contexts[id],
+              let job = jobs.first(where: { $0.id == id }) else { return }
+        var directory = Self.checkpointURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var resources = URLResourceValues()
+        resources.isExcludedFromBackup = true
+        try directory.setResourceValues(resources)
+        try JSONEncoder().encode(Checkpoint(job: job, context: context, tasks: backgroundTasks))
+            .write(to: Self.checkpointURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private func restoreCheckpoint() {
+        guard let data = try? Data(contentsOf: Self.checkpointURL),
+              let snapshot = try? JSONDecoder().decode(Checkpoint.self, from: data) else { return }
+        var job = snapshot.job
+        var context = snapshot.context
+        let id = job.id
+        job.state = .downloading
+        job.isRefreshingSource = false
+        for slot in [StreamSlot.video, .audio] {
+            let file = Self.tempFileURL(jobID: id, slot: slot)
+            let onDisk = FileManager.default.fileExists(atPath: file.path)
+            if slot == .video {
+                context.videoDone = context.videoDone && onDisk
+                context.videoFile = context.videoDone ? file : nil
+            } else {
+                context.audioDone = context.audioDone && onDisk
+                context.audioFile = context.audioDone ? file : nil
+            }
+        }
+        jobs = [job]
+        contexts[id] = context
+        runningJobID = id
+        backgroundTasks = snapshot.tasks
+        Task { [weak self] in
+            guard let self else { return }
+            let tasks = await session.allTasks
+            guard runningJobID == id, let context = contexts[id] else { return }
+            if context.videoDone && (context.audioStream == nil || context.audioDone) {
+                await finalize(jobID: id)
+                return
+            }
+            let matching = tasks.filter { handles($0, jobID: id) }
+            runningTasks[id] = matching
+            for task in matching where task.state == .suspended { task.resume() }
+            // 已完成的后台任务有时先从 allTasks 消失，稍后才送达代理回调。
+            try? await Task.sleep(for: .seconds(2))
+            guard runningJobID == id, let context = contexts[id],
+                  jobs.first(where: { $0.id == id })?.state == .downloading else { return }
+            let present = Set((await session.allTasks).compactMap { task -> StreamSlot? in
+                guard handles(task, jobID: id) else { return nil }
+                return Self.decode(taskDescription: task.taskDescription)?.1
+            })
+            guard runningJobID == id, jobs.first(where: { $0.id == id })?.state == .downloading else { return }
+            if context.videoStream.isHLS {
+                beginTransfer(jobID: id, isHLS: true)
+            } else {
+                startSingle(jobID: id, excluding: present)
+            }
+        }
+    }
+
     init(library: LibraryStore, policy: URLGuard) {
         self.library = library
         self.policy = policy
         self.coverClient = HTTPClient(policy: policy)
         super.init()
 
-        let configuration = URLSessionConfiguration.default
+        // 走系统后台会话：退到后台、锁屏、甚至进程被系统回收后，单连接任务仍由系统接着下完，
+        // 下完再唤醒本类做封装。之前用 default 会话，一进后台连接就被冻结，封装也跟着「操作已停止」。
+        let configuration = URLSessionConfiguration.background(withIdentifier: Self.backgroundIdentifier)
+        configuration.sessionSendsLaunchEvents = true
+        configuration.isDiscretionary = false
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60 * 60 * 6
         configuration.httpShouldSetCookies = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         // 主队列回调，便于直接驱动 @MainActor 状态；进度回调本身很轻
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+
+        // 平台视频下载不经过网盘下载中心，这里把当前任务报给灵动岛，
+        // 否则视频在下载时灵动岛一直是空白。
+        DownloadIsland.shared.videoProvider = { [weak self] in
+            guard let self else { return nil }
+            let states: [TaskState] = [.downloading, .remuxing]
+            guard let job = self.jobs.first(where: { states.contains($0.state) }) else { return nil }
+            return DownloadIsland.VideoStatus(
+                title: job.displayTitle,
+                progress: job.state == .downloading ? job.progress : nil,
+                receivedBytes: job.receivedBytes,
+                running: job.state == .downloading
+            )
+        }
+
+        // 后台会话本身由系统接着下，但「下完之后封装 + 存相册」仍在本进程里跑。
+        // 进后台时申请一段执行时间，否则进程一被挂起，收尾就停在那里：
+        // 用户看到的就是「后台下载不行」。任务结束 / 回前台马上归还。
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.segmenter?.cancel()
+                self?.beginBackgroundAssertion()
+            }
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.endBackgroundAssertion() }
+        }
+        restoreCheckpoint()
+    }
+
+    private var backgroundAssertion: UIBackgroundTaskIdentifier = .invalid
+
+    /// 收尾（封装 / 保存 / 落盘）期间向系统多要一点时间；没有任务时不占额度
+    private func beginBackgroundAssertion() {
+        guard backgroundAssertion == .invalid else { return }
+        guard jobs.contains(where: { [TaskState.downloading, .remuxing].contains($0.state) }) else { return }
+        backgroundAssertion = UIApplication.shared.beginBackgroundTask(withName: "FileDeck video finalize") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundAssertion() }
+        }
+    }
+
+    private func endBackgroundAssertion() {
+        guard backgroundAssertion != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundAssertion)
+        backgroundAssertion = .invalid
     }
 
     // MARK: - 入队
@@ -234,6 +362,11 @@ final class DownloadManager: NSObject, ObservableObject {
         runningJobID = jobID
         jobs[index].state = .downloading
         jobs[index].errorMessage = nil
+        backgroundTasks = [:]
+        do { try saveCheckpoint() } catch {
+            AppLog.error(AppLog.download, "无法保存下载恢复信息：\(error.localizedDescription)")
+        }
+        DownloadIsland.shared.videoDidChange()
 
         if refreshBeforeRetry.remove(jobID) != nil {
             transferFailed(jobID: jobID, failure: .network("正在重新解析来源"), refreshNow: true)
@@ -257,10 +390,12 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let context = contexts[jobID] else { return }
         let videoRequest = makeRequest(context.videoStream, media: context.media)
 
-        if settings?.multiThreadDownload ?? false {
+        // 分段下载用的是前台会话：退到后台连接会被冻结，所以只在 App 活跃时分段。
+        // 后台一律走系统后台会话的单连接，锁屏、切走都能下完。
+        if (settings?.multiThreadDownload ?? false), UIApplication.shared.applicationState == .active {
             let probe = await SegmentedDownloader.probe(videoRequest)
             guard !Task.isCancelled, runningJobID == jobID else { return }
-            if probe.supportsRange, probe.total >= 12 * 1024 * 1024 {
+            if UIApplication.shared.applicationState == .active, probe.supportsRange, probe.total >= 12 * 1024 * 1024 {
                 let destination = Self.tempFileURL(jobID: jobID, slot: .video)
                 AppLog.info(AppLog.download, "分段下载：\(probe.total) 字节，最多 \(settings?.segmentCount ?? 4) 段并行")
                 let segmenter = SegmentedDownloader()
@@ -315,31 +450,30 @@ final class DownloadManager: NSObject, ObservableObject {
         startSingle(jobID: jobID)
     }
 
-    /// 原来的单连接路径（也用作分段失败时的兜底）
-    private func startSingle(jobID: UUID) {
+    private func startSingle(jobID: UUID, excluding existing: Set<StreamSlot> = []) {
         guard let context = contexts[jobID] else { return }
-        var tasks: [URLSessionTask] = []
-
-        let videoTask = session.downloadTask(with: makeRequest(context.videoStream, media: context.media))
-        videoTask.taskDescription = Self.encode(jobID: jobID, slot: .video)
-        tasks.append(videoTask)
-
-        if let audioStream = context.audioStream {
-            let audioTask = session.downloadTask(with: makeRequest(audioStream, media: context.media))
-            audioTask.taskDescription = Self.encode(jobID: jobID, slot: .audio)
-            tasks.append(audioTask)
+        if !context.videoDone && !existing.contains(.video) {
+            startBackgroundStream(context.videoStream, slot: .video, jobID: jobID)
         }
-
-        runningTasks[jobID] = tasks
-        tasks.forEach { $0.resume() }
+        if let audio = context.audioStream, !context.audioDone, !existing.contains(.audio) {
+            startBackgroundStream(audio, slot: .audio, jobID: jobID)
+        }
     }
 
-    /// 视频已经用分段下完后，音频仍走普通单连接（音频体积小，切段没意义）
     private func startAudioIfNeeded(jobID: UUID) {
-        guard let context = contexts[jobID], let audioStream = context.audioStream else { return }
-        let task = session.downloadTask(with: makeRequest(audioStream, media: context.media))
-        task.taskDescription = Self.encode(jobID: jobID, slot: .audio)
+        guard let audio = contexts[jobID]?.audioStream else { return }
+        startBackgroundStream(audio, slot: .audio, jobID: jobID)
+    }
+
+    private func startBackgroundStream(_ stream: StreamInfo, slot: StreamSlot, jobID: UUID) {
+        guard runningJobID == jobID, let context = contexts[jobID] else { return }
+        let task = session.downloadTask(with: makeRequest(stream, media: context.media))
+        task.taskDescription = Self.encode(jobID: jobID, slot: slot)
         runningTasks[jobID, default: []].append(task)
+        backgroundTasks[slot] = task.taskIdentifier
+        do { try saveCheckpoint() } catch {
+            AppLog.error(AppLog.download, "无法保存后台传输信息：\(error.localizedDescription)")
+        }
         task.resume()
     }
 
@@ -378,6 +512,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func applyHLSProgress(jobID: UUID, progress: Double) {
         guard runningJobID == jobID, let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         jobs[index].progress = min(1.0, max(0, progress))
+        DownloadIsland.shared.videoDidChange()
     }
 
     private func makeRequest(_ stream: StreamInfo, media: ResolvedMedia) -> URLRequest {
@@ -424,30 +559,44 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let context = contexts[jobID], let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         let received = context.receivedVideo + context.receivedAudio
         let expectedTotal: Int64? = {
-            guard context.expectedVideo != nil || context.expectedAudio != nil else { return nil }
-            return (context.expectedVideo ?? 0) + (context.expectedAudio ?? 0)
+            guard let video = context.expectedVideo ?? context.videoStream.contentLength, video > 0 else { return nil }
+            guard let audioStream = context.audioStream else { return video }
+            guard let audio = context.expectedAudio ?? audioStream.contentLength, audio > 0 else { return nil }
+            return video + audio
         }()
 
         jobs[index].receivedBytes = received
         jobs[index].totalBytes = expectedTotal
-        if let expectedTotal, expectedTotal > 0 {
-            jobs[index].progress = min(1.0, Double(received) / Double(expectedTotal))
-        }
+        jobs[index].progress = expectedTotal.map { min(0.99, Double(received) / Double($0)) }
+        DownloadIsland.shared.videoDidChange()
     }
 
     private func streamCompleted(jobID: UUID, slot: StreamSlot, file: URL) {
         guard var context = contexts[jobID] else { return }
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
         switch slot {
         case .video:
             context.videoDone = true
             context.videoFile = file
+            if let size, size > 0 {
+                context.receivedVideo = size
+                context.expectedVideo = size
+            }
         case .audio:
             context.audioDone = true
             context.audioFile = file
+            if let size, size > 0 {
+                context.receivedAudio = size
+                context.expectedAudio = size
+            }
         case .merged:
             break
         }
         contexts[jobID] = context
+        backgroundTasks[slot] = nil
+        do { try saveCheckpoint() } catch {
+            AppLog.error(AppLog.download, "无法保存已完成的轨道：\(error.localizedDescription)")
+        }
         refreshProgress(jobID: jobID)
 
         let needsAudio = context.audioURL != nil
@@ -463,8 +612,15 @@ final class DownloadManager: NSObject, ObservableObject {
               let index = jobs.firstIndex(where: { $0.id == jobID && $0.state == .downloading }) else { return }
         jobs[index].state = .remuxing
         jobs[index].progress = 1
+        DownloadIsland.shared.videoDidChange()
+        // 收尾阶段可能在后台跑：确保有执行时间，做完立刻归还
+        beginBackgroundAssertion()
         defer {
+            TransferAppDelegate.finishVideoBackgroundEvents()
             if runningJobID == jobID { releaseTransfer(jobID: jobID) }
+            if !jobs.contains(where: { [TaskState.downloading, .remuxing].contains($0.state) }) {
+                endBackgroundAssertion()
+            }
         }
 
         do {
@@ -493,6 +649,7 @@ final class DownloadManager: NSObject, ObservableObject {
             jobs[idx].outputURL = urls.first
             jobs[idx].outputFileName = urls.first?.lastPathComponent ?? jobs[idx].outputFileName
             jobs[idx].finishedAt = Date()
+            DownloadIsland.shared.videoDidChange()
             onCompletion?(jobs[idx], urls)
             AppLog.info(AppLog.download, "完成：\(jobs[idx].outputFileName)（\(String(format: "%.1f", inspection.duration))s）")
             cleanupTempFiles(jobID: jobID)
@@ -500,6 +657,24 @@ final class DownloadManager: NSObject, ObservableObject {
         } catch {
             guard runningJobID == jobID else { cleanupTempFiles(jobID: jobID); return }
             fail(jobID: jobID, failure: (error as? SourceFailure) ?? .remuxFailed(error.localizedDescription))
+        }
+    }
+
+    /// 进程被系统回收后重启：旧后台会话里的任务下完时，内存里的任务表已经空了。
+    /// 把成品挪进「平台下载」，至少不让已经下好的文件跟着临时目录一起被清掉。
+    private func rescueOrphan(_ location: URL, slot: StreamSlot) {
+        guard contexts.isEmpty, jobs.isEmpty else { return }
+        let directory = library.rootDirectory.appendingPathComponent(LibraryStore.platformDownloads, isDirectory: true)
+        let ext = slot == .audio ? "m4a" : "mp4"
+        let name = "后台下载-" + String(UUID().uuidString.prefix(8)) + "." + ext
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let target = directory.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.moveItem(at: location, to: target)
+            AppLog.info(AppLog.download, "后台恢复：已保住孤儿文件 \(name)")
+        } catch {
+            AppLog.error(AppLog.download, "后台恢复保存失败：\(error.localizedDescription)")
         }
     }
 
@@ -526,6 +701,7 @@ final class DownloadManager: NSObject, ObservableObject {
             jobs[index].errorMessage = failure.errorDescription
             jobs[index].finishedAt = Date()
         }
+        DownloadIsland.shared.videoDidChange()
         // 失败时移除半成品，避免用户以为拿到了文件
         if let context = contexts[jobID], let file = context.videoFile {
             try? FileManager.default.removeItem(at: file)
@@ -535,12 +711,15 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func handles(_ task: URLSessionTask, jobID: UUID) -> Bool {
-        runningJobID == jobID && runningTasks[jobID, default: []].contains { $0 === task }
+        guard runningJobID == jobID, let (_, slot) = Self.decode(taskDescription: task.taskDescription) else { return false }
+        return backgroundTasks[slot] == task.taskIdentifier
     }
 
     private func releaseTransfer(jobID: UUID) {
         runningTasks.removeValue(forKey: jobID)?.forEach { $0.cancel() }
         transferTask = nil
+        backgroundTasks = [:]
+        try? FileManager.default.removeItem(at: Self.checkpointURL)
         runningJobID = nil
         pump()
     }
@@ -548,6 +727,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func transferFailed(jobID: UUID, failure: SourceFailure, refreshNow: Bool = false) {
         guard runningJobID == jobID else { return }
         runningTasks.removeValue(forKey: jobID)?.forEach { $0.cancel() }
+        backgroundTasks = [:]
         let expired: Bool
         if case .http(let status, _) = failure {
             expired = [401, 403, 404, 410, 412].contains(status)
@@ -685,8 +865,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     nonisolated private static func tempDirectory(jobID: UUID) -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("BiliSavePro", isDirectory: true)
+        URL.applicationSupportDirectory
+            .appendingPathComponent("FileDeckVideoTransfers", isDirectory: true)
             .appendingPathComponent(jobID.uuidString, isDirectory: true)
     }
 
@@ -711,6 +891,18 @@ final class DownloadManager: NSObject, ObservableObject {
 
 extension DownloadManager: URLSessionDownloadDelegate {
 
+    /// 后台会话把这批事件处理完之后必须调用系统给的回调，否则系统会一直认为 App 还在忙，后续唤醒会被降权。
+    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        MainActor.assumeIsolated {
+            if let id = runningJobID, let context = contexts[id], context.videoDone,
+               context.audioStream == nil || context.audioDone {
+                // The last track is already on disk. Finish merging before returning the wake-up callback.
+                return
+            }
+            TransferAppDelegate.finishVideoBackgroundEvents()
+        }
+    }
+
     nonisolated func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -733,7 +925,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
     ) {
         guard let (jobID, slot) = Self.decode(taskDescription: downloadTask.taskDescription) else { return }
         MainActor.assumeIsolated {
-            guard self.handles(downloadTask, jobID: jobID) else { return }
+            guard self.handles(downloadTask, jobID: jobID) else {
+                if let response = downloadTask.response as? HTTPURLResponse,
+                   (200..<300).contains(response.statusCode),
+                   !["text/html", "application/json"].contains(response.mimeType?.lowercased() ?? "") {
+                    self.rescueOrphan(location, slot: slot)
+                }
+                return
+            }
             if let response = downloadTask.response as? HTTPURLResponse {
                 if !(200..<300).contains(response.statusCode) {
                     self.transferFailed(jobID: jobID, failure: .http(status: response.statusCode, host: response.url?.host ?? ""))

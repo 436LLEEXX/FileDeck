@@ -299,11 +299,15 @@ final class SystemDownloads: NSObject, @preconcurrency URLSessionDownloadDelegat
 @MainActor
 final class TransferAppDelegate: NSObject, UIApplicationDelegate {
     private static var systemCompletion: (() -> Void)?
+    private static var videoCompletion: (() -> Void)?
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         if identifier == SystemDownloads.identifier {
             Self.systemCompletion = completionHandler
+        } else if identifier == DownloadManager.backgroundIdentifier {
+            // 平台视频下载的后台会话：等 DownloadManager 的代理把这批事件处理完再回调系统
+            Self.videoCompletion = completionHandler
         } else if !FileDeckDownloadServices.routeBackgroundSession(identifier, completion: completionHandler) {
             completionHandler()
         }
@@ -328,6 +332,13 @@ final class TransferAppDelegate: NSObject, UIApplicationDelegate {
     static func finishBackgroundEvents() {
         let completion = systemCompletion
         systemCompletion = nil
+        completion?()
+    }
+
+    /// 视频下载后台会话的事件处理完了，把系统回调还给它
+    static func finishVideoBackgroundEvents() {
+        let completion = videoCompletion
+        videoCompletion = nil
         completion?()
     }
 }

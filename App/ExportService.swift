@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import AVFoundation
 import UIKit
 
 enum ExportError: LocalizedError {
@@ -37,16 +38,41 @@ enum ExportService {
         guard await canAddToPhotos(requestAccess: requestAccess) else {
             throw ExportError.photoPermissionDenied
         }
+
+        var lastError: Error
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                let request = PHAssetCreationRequest.forAsset()
-                let options = PHAssetResourceCreationOptions()
-                options.shouldMoveFile = false
-                request.addResource(with: .video, fileURL: url, options: options)
-            }
+            try await addVideoAsset(at: url)
+            return
         } catch {
-            throw ExportError.saveFailed(error.localizedDescription)
+            lastError = error
+            AppLog.error(AppLog.app, "相册原件导入失败：\(errorCode(error))")
+            guard isInvalidResource(error) else {
+                throw ExportError.saveFailed(errorCode(error))
+            }
         }
+
+        let asset = AVURLAsset(url: url)
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality] {
+            try Task.checkCancellation()
+            let output = FileManager.default.temporaryDirectory
+                .appendingPathComponent("photos-\(UUID().uuidString).mp4")
+            defer { try? FileManager.default.removeItem(at: output) }
+            do {
+                try await exportForPhotos(asset, preset: preset, to: output)
+            } catch {
+                AppLog.error(AppLog.app, "相册视频导出失败（\(preset)）：\(errorCode(error))")
+                continue
+            }
+            do {
+                try await addVideoAsset(at: output)
+                return
+            } catch {
+                lastError = error
+                AppLog.error(AppLog.app, "相册导出后导入失败（\(preset)）：\(errorCode(error))")
+                guard isInvalidResource(error) else { break }
+            }
+        }
+        throw ExportError.saveFailed(errorCode(lastError))
     }
 
     static func saveImageToPhotos(data: Data) async throws {
@@ -61,6 +87,52 @@ enum ExportService {
             }
         } catch {
             throw ExportError.saveFailed(error.localizedDescription)
+        }
+    }
+
+    private static func addVideoAsset(at url: URL) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            let options = PHAssetResourceCreationOptions()
+            options.shouldMoveFile = false
+            request.addResource(with: .video, fileURL: url, options: options)
+        }
+    }
+
+    private static func isInvalidResource(_ error: Error) -> Bool {
+        let value = error as NSError
+        return value.domain == PHPhotosErrorDomain && value.code == PHPhotosError.Code.invalidResource.rawValue
+    }
+
+    private static func errorCode(_ error: Error) -> String {
+        let value = error as NSError
+        return "\(value.localizedDescription)（\(value.domain) \(value.code)）"
+    }
+
+    private static func exportForPhotos(_ asset: AVAsset, preset: String, to output: URL) async throws {
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: preset),
+              exporter.supportedFileTypes.contains(.mp4) else {
+            throw ExportError.saveFailed("视频无法导出为 MP4")
+        }
+        exporter.outputURL = output
+        exporter.outputFileType = .mp4
+        exporter.shouldOptimizeForNetworkUse = true
+        try await run(exporter)
+    }
+
+    private static func run(_ exporter: AVAssetExportSession) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            exporter.exportAsynchronously {
+                switch exporter.status {
+                case .completed:
+                    continuation.resume()
+                case .cancelled:
+                    continuation.resume(throwing: ExportError.saveFailed("导出已取消"))
+                default:
+                    let detail = exporter.error?.localizedDescription ?? "导出未完成"
+                    continuation.resume(throwing: ExportError.saveFailed(detail))
+                }
+            }
         }
     }
 }

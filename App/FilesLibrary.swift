@@ -177,6 +177,13 @@ final class FilesLibrary: ObservableObject {
                       [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code) else { continue }
             }
             removed.insert(target.id)
+            if target.kind == .video {
+                for companion in companions(afterRemovingVideo: url) {
+                    guard let id = paths.relative(companion), let safeURL = paths.url(id),
+                          !pendingBTPaths.contains(id) else { continue }
+                    if (try? fileManager.removeItem(at: safeURL)) != nil { removed.insert(id) }
+                }
+            }
             var parts = target.id.split(separator: "/").dropLast()
             while parts.count > 1 {
                 parents.insert(parts.joined(separator: "/"))
@@ -192,6 +199,27 @@ final class FilesLibrary: ObservableObject {
         }
         refresh()
         return removed
+    }
+
+    /// Only platform downloads have the app-generated sidecar naming convention.
+    private func companions(afterRemovingVideo url: URL) -> [URL] {
+        guard let relative = paths.relative(url) else { return [] }
+        let parts = relative.split(separator: "/")
+        guard parts.count == 5, parts[0] == LibraryStore.directoryName,
+              parts[1] == LibraryStore.platformDownloads,
+              Platform.allCases.contains(where: { $0.displayName == String(parts[2]) }) else { return [] }
+        let folder = url.deletingLastPathComponent()
+        let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let entries = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(resourceKeys)),
+              !entries.contains(where: { LocalFileItem.kind(for: $0) == .video }) else { return [] }
+        return entries.filter { entry in
+            let kind = LocalFileItem.kind(for: entry)
+            let isCover = entry.deletingPathExtension().lastPathComponent == "封面" &&
+                (kind == .image || kind == .gif)
+            guard isCover || entry.lastPathComponent == "详情.json",
+                  let values = try? entry.resourceValues(forKeys: resourceKeys) else { return false }
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }
     }
 
     // MARK: - 扫描

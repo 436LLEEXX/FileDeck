@@ -66,18 +66,38 @@ enum Remuxer {
             compositionVideo.preferredTransform = transform
         }
 
-        try? FileManager.default.removeItem(at: outputURL)
-        let preset = alignCapturedTracks ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: preset) else {
-            throw SourceFailure.remuxFailed("当前设备无法创建导出会话")
+        // 无损封装优先：passthrough 只换容器不重编码，一两秒就能完成，也不容易因为耗时过长
+        // 被系统在后台挂起（之前直接用 HighestQuality 重编码整段 1080P，后台必被打断，报「操作已停止」）。
+        // 只有源编码塞不进 MP4（个别平台的 VP9 / AV1），或者网页抓取的分片时间戳不规范
+        // 让 passthrough 失败时，才退回重编码。两条路都给，避免「文件已经下好、只因封装失败」
+        // 把整条任务判死（IG 那种抓流就是这样：源文件在，成品没出来）。
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        var lastError: Error?
+        for preset in presets {
+            try Task.checkCancellation()
+            guard let exporter = AVAssetExportSession(asset: composition, presetName: preset) else {
+                lastError = SourceFailure.remuxFailed("当前设备无法创建导出会话")
+                continue
+            }
+            try? FileManager.default.removeItem(at: outputURL)
+            exporter.outputURL = outputURL
+            exporter.outputFileType = .mp4
+            exporter.shouldOptimizeForNetworkUse = true
+            do {
+                try await runExport(exporter)
+                try Task.checkCancellation()
+                return try await inspect(fileURL: outputURL, expectsAudio: true)
+            } catch let failure as SourceFailure {
+                // 用户主动取消必须原样抛出，不能当成封装失败去重试
+                if failure == .cancelled { throw failure }
+                lastError = failure
+                try? FileManager.default.removeItem(at: outputURL)
+            } catch {
+                lastError = error
+                try? FileManager.default.removeItem(at: outputURL)
+            }
         }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-
-        try await runExport(exporter)
-        try Task.checkCancellation()
-        return try await inspect(fileURL: outputURL, expectsAudio: true)
+        throw lastError ?? SourceFailure.remuxFailed("当前设备无法创建导出会话")
     }
 
     private static func sampleRange(_ track: AVAssetTrack, asset: AVAsset, type: AVMediaType) async throws -> CMTimeRange {
