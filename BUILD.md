@@ -7,7 +7,7 @@ This tree contains the application, extensions, and Rust bridge source. Prepare 
 | 路径 / Path | 来源 / Source |
 | --- | --- |
 | `vendor/Archive/FileDeckArchive.xcframework` | `bash scripts/build-archive-engine.sh` |
-| `vendor/BiliRqbit/BiliRqbit.xcframework` | `bash scripts/build_librqbit.sh` |
+| `vendor/BiliRqbit/BiliRqbit.xcframework` | `bash scripts/build_librqbit.sh all` |
 | `vendor/Python.xcframework` | [BeeWare Python Apple Support](https://github.com/beeware/Python-Apple-support), CPython 3.14 |
 | `vendor/libvlc.xcframework` | [VideoLAN VLC](https://code.videolan.org/videolan/vlc), static iOS build with headers and required architectures |
 
